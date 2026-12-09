@@ -1,6 +1,6 @@
 // Le site github.io est partagé avec d'autres jeux : on ne touche qu'aux caches qui portent ce préfixe.
 const CACHE_PREFIX = 'bricks-main-';
-const CACHE_NAME = CACHE_PREFIX + 'v2';
+const CACHE_NAME = CACHE_PREFIX + 'v3';
 const PRECACHE_URLS = [
   './',
   './index.html',

@@ -1852,8 +1852,11 @@ function init() {
   loadRoot();
   bind();
   const ids = Object.keys(ROOT.profiles);
-  if (ids.length === 1) enterProfile(ids[0]);
-  else showProfiles();
+  const ouvrir = () => { if (ids.length === 1) enterProfile(ids[0]); else showProfiles(); };
+  // Connecté au vaisseau « Coincés en orbite » ? On ouvre directement le profil de cet accès (online.js)
+  if (typeof shipBridge === "function" && typeof shipStored === "function" && shipStored() && !/access_token=/.test(location.hash)) {
+    shipBridge().then((ok) => { if (!ok) ouvrir(); }, ouvrir);
+  } else ouvrir();
   handleAuthRedirect();
   setInterval(loop, 250);
   window.addEventListener("beforeunload", save);

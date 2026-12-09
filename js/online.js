@@ -16,8 +16,31 @@ const Online = {
 let FV = null;              // état de la fenêtre « Amis » : { view, other }
 const CLIENTS = {};         // un client par profil local (chacun garde sa propre session)
 
+// ---------- Accès du vaisseau « Coincés en orbite » ----------
+// Le vaisseau (manceau-aurelien.github.io/coinces-en-orbite/) est à la même adresse et sur la même base :
+// sa session est rangée sous "coinces-acces". Un profil relié à cet accès (P.cloud.ship) utilise ce même
+// client : une seule connexion pour le vaisseau, BRICKS et les autres applis du bord.
+const SHIP_KEY = "coinces-acces";
+let SHIP_CLIENT = null;
+function shipClient() {
+  if (!HAS_CLOUD) return null;
+  if (!SHIP_CLIENT) SHIP_CLIENT = window.supabase.createClient(CLOUD_URL, CLOUD_KEY, {
+    auth: { storageKey: SHIP_KEY, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit" },
+  });
+  return SHIP_CLIENT;
+}
+function shipStored() { try { return !!localStorage.getItem(SHIP_KEY); } catch (e) { return false; } }
+// Le profil passe sur l'accès du vaisseau : son ancienne session BRICKS est oubliée sur cet appareil
+function moveToShip(p) {
+  try { localStorage.removeItem("bricks-sb-" + p.id); } catch (e) { /* */ }
+  delete CLIENTS[p.id];
+  p.cloud.ship = true; delete p.cloud.expired;
+}
+
 function clientFor(pid) {
   if (!HAS_CLOUD) return null;
+  const prof = ROOT && ROOT.profiles && ROOT.profiles[pid];
+  if (prof && prof.cloud && prof.cloud.ship) return shipClient();
   if (!CLIENTS[pid]) {
     CLIENTS[pid] = window.supabase.createClient(CLOUD_URL, CLOUD_KEY, {
       auth: { storageKey: "bricks-sb-" + pid, persistSession: true, autoRefreshToken: true, detectSessionInUrl: false, flowType: "implicit" },
@@ -410,7 +433,8 @@ function renderAuthForm(mode, opts = {}) {
     if (signup && !validUsername(uname)) return err(X("errUsername"));
     if (!validEmail(email)) return err(X("errEmail"));
     if (pass.length < 6) return err(X("errPassword"));
-    const pid = opts.pid || P.id, sb = clientFor(pid);
+    // Personne n'est connecté au vaisseau dans ce navigateur : on se connecte par son accès (vaisseau + BRICKS d'un coup)
+    const pid = opts.pid || P.id, viaShip = HAS_CLOUD && !shipStored(), sb = viaShip ? shipClient() : clientFor(pid);
     if (!sb) return err(X("offline"));
     Online.busy = true; $("#f-submit").disabled = true; err("…", true);
     try {
@@ -422,7 +446,7 @@ function renderAuthForm(mode, opts = {}) {
         if (error) return err(authError(error, lang));
         if (data.user && data.user.identities && data.user.identities.length === 0) return err(X("errExists"));
         if (!data.session) return err(X("checkEmail"), true);
-        await finishLink(data.session.user, uname, email);
+        await finishLink(data.session.user, uname, email, viaShip);
       } else {
         const { data, error } = await sb.auth.signInWithPassword({ email, password: pass });
         if (error) return err(authError(error, lang));
@@ -430,7 +454,7 @@ function renderAuthForm(mode, opts = {}) {
         const other = Object.values(ROOT.profiles).find((p) => p !== P && p.cloud && p.cloud.userId === data.user.id);
         if (other) { await sb.auth.signOut({ scope: "local" }); return err(X("errAlreadyLinked", esc(other.name))); }
         const prof = await sb.from("profiles").select("username").eq("id", data.user.id).maybeSingle();
-        await finishLink(data.session.user, (prof.data && prof.data.username) || email.split("@")[0], email);
+        await finishLink(data.session.user, (prof.data && prof.data.username) || email.split("@")[0], email, viaShip);
       }
     } catch (e) { err(authError(e, lang)); }
     finally { Online.busy = false; const s = $("#f-submit"); if (s) s.disabled = false; }
@@ -447,8 +471,9 @@ function renderAuthForm(mode, opts = {}) {
   };
 }
 
-async function finishLink(user, username, email) {
+async function finishLink(user, username, email, viaShip = false) {
   P.cloud = { userId: user.id, username, email };
+  if (viaShip) moveToShip(P);
   save();
   await onlineAttach();     // fusionne, envoie la sauvegarde, charge les amis
   SFX.unlock();
@@ -651,35 +676,87 @@ function restoreAccountModal() {
   renderAuthForm("login", {
     lang, pid, noBack: true, restore: true, title: tr(lang, "restoreTitle"),
     onLogin: async (session, sb) => {
-      const userId = session.user.id;
+      const userId = session.user.id, viaShip = sb === SHIP_CLIENT;
       const existing = Object.values(ROOT.profiles).find((p) => p.cloud && p.cloud.userId === userId);
       if (existing) {           // déjà sur cet appareil : on lui transmet la session
-        const raw = localStorage.getItem("bricks-sb-" + pid);
-        if (raw) localStorage.setItem("bricks-sb-" + existing.id, raw);
-        localStorage.removeItem("bricks-sb-" + pid); delete CLIENTS[pid]; delete CLIENTS[existing.id];
-        delete existing.cloud.expired; save();
+        if (viaShip) moveToShip(existing);
+        else {
+          const raw = localStorage.getItem("bricks-sb-" + pid);
+          if (raw) localStorage.setItem("bricks-sb-" + existing.id, raw);
+          localStorage.removeItem("bricks-sb-" + pid); delete CLIENTS[pid]; delete CLIENTS[existing.id];
+          delete existing.cloud.expired;
+        }
+        save();
         return enterProfile(existing.id);
       }
-      const [prof, sv] = await Promise.all([
-        sb.from("profiles").select("username, avatar").eq("id", userId).maybeSingle(),
-        sb.from("saves").select("data").eq("user_id", userId).maybeSingle(),
-      ]);
-      const username = (prof.data && prof.data.username) || session.user.email.split("@")[0];
-      const d = (sv.data && sv.data.data) || {};
-      let name = username;
-      while (Object.values(ROOT.profiles).some((p) => p.name.toLowerCase() === name.toLowerCase())) name += "²";
-      const paths = {};
-      for (const [k, st] of Object.entries(d.paths || {})) if (COURSES[k]) paths[k] = Object.assign(freshPath(), st, { lastTick: Date.now() });
-      ROOT.profiles[pid] = {
-        id: pid, name, avatar: (prof.data && prof.data.avatar) || d.avatar || "🦊", created: Date.now(),
-        settings: d.settings || { sound: true }, lastPath: paths[d.lastPath] ? d.lastPath : Object.keys(paths)[0] || "en",
-        paths, cloud: { userId, username, email: session.user.email },
-      };
-      save();
-      if (!Object.keys(paths).length) return choosePathModal(lang, (p) => enterProfile(pid, p));
-      enterProfile(pid);
+      await profileFromCloud(pid, session, sb, viaShip);
+      openNewProfile(pid, lang);
     },
   });
+}
+
+// Crée sur cet appareil un profil à partir du compte en ligne (pseudo, avatar, sauvegarde)
+async function profileFromCloud(pid, session, sb, viaShip) {
+  const userId = session.user.id;
+  const [prof, sv] = await Promise.all([
+    sb.from("profiles").select("username, avatar").eq("id", userId).maybeSingle(),
+    sb.from("saves").select("data").eq("user_id", userId).maybeSingle(),
+  ]);
+  const username = (prof.data && prof.data.username) || (session.user.email || "").split("@")[0] || "player";
+  const d = (sv.data && sv.data.data) || {};
+  let name = username;
+  while (Object.values(ROOT.profiles).some((p) => p.name.toLowerCase() === name.toLowerCase())) name += "²";
+  const paths = {};
+  for (const [k, st] of Object.entries(d.paths || {})) if (COURSES[k]) paths[k] = Object.assign(freshPath(), st, { lastTick: Date.now() });
+  ROOT.profiles[pid] = {
+    id: pid, name, avatar: (prof.data && prof.data.avatar) || d.avatar || "🦊", created: Date.now(),
+    settings: d.settings || { sound: true }, lastPath: paths[d.lastPath] ? d.lastPath : Object.keys(paths)[0] || "en",
+    paths, cloud: { userId, username, email: session.user.email },
+  };
+  if (viaShip) moveToShip(ROOT.profiles[pid]);
+  save();
+  return ROOT.profiles[pid];
+}
+function openNewProfile(pid, lang) {
+  if (!Object.keys(ROOT.profiles[pid].paths).length) return choosePathModal(lang, (p) => enterProfile(pid, p));
+  enterProfile(pid);
+}
+
+// Au démarrage : quelqu'un est connecté au vaisseau dans ce navigateur → on ouvre directement son profil BRICKS,
+// avec sa sauvegarde en ligne. Renvoie true si un profil a été ouvert.
+async function shipBridge() {
+  if (!HAS_CLOUD || !shipStored()) return false;
+  try {
+    const sb = shipClient();
+    const { data } = await sb.auth.getSession();
+    const session = data && data.session;
+    if (!session) return false;
+    const userId = session.user.id, all = Object.values(ROOT.profiles);
+    // 1. un profil déjà relié à ce compte sur cet appareil
+    let prof = all.find((p) => p.cloud && p.cloud.userId === userId);
+    // 2. sinon, l'unique profil de l'appareil, jamais relié à un compte, rejoint l'accès — seulement si ce compte
+    //    n'a encore aucune sauvegarde BRICKS (sinon on pourrait écraser la progression en ligne d'un autre joueur)
+    if (!prof && all.length === 1 && !all[0].cloud) {
+      const sv = await sb.from("saves").select("user_id").eq("user_id", userId).maybeSingle();
+      if (!sv.error && !sv.data) {
+        prof = all[0];
+        const pr = await sb.from("profiles").select("username").eq("id", userId).maybeSingle();
+        prof.cloud = { userId, username: (pr.data && pr.data.username) || prof.name, email: session.user.email };
+      }
+    }
+    if (prof) {
+      if (!prof.cloud.ship) moveToShip(prof); else delete prof.cloud.expired;
+      save();
+      enterProfile(prof.id);
+      return true;
+    }
+    // 3. sinon, un nouveau profil tiré du compte en ligne
+    if (all.length >= MAX_PROFILES) return false;
+    const pid = uid();
+    await profileFromCloud(pid, session, sb, true);
+    openNewProfile(pid, ROOT.uiLang);
+    return true;
+  } catch (e) { return false; }
 }
 
 // Au retour d'un lien reçu par e-mail (confirmation / mot de passe oublié)
